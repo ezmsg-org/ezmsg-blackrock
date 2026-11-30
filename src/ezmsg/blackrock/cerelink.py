@@ -788,7 +788,7 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
                 if offsets is not None:
                     new_offset = offsets[0]
                 else:
-                    new_offset = time.monotonic() - st.template.axes["time"].gain * len(out_dat)
+                    new_offset = time.monotonic() - st.template.axes["time"].gain * max(0, len(out_dat) - 1)
             new_offset -= st.filter_delay
 
             template = st.template
@@ -1049,7 +1049,10 @@ class CereLinkSpikeProducer(_CereLinkBaseProducer[CereLinkSpikeSettings, CereLin
                 st.session, (emit_origin_ns, last_ns), stream_id=_SPIKE_STREAM_ID
             )
             if offsets is None:
-                new_offset = time.monotonic()
+                # We just finished accumulating one window of length `st.n_t`
+                # samples at `_SPIKE_FS`, so the window's origin was one window
+                # duration ago.
+                new_offset = time.monotonic() - st.n_t / _SPIKE_FS
             else:
                 new_offset = offsets[0]
 

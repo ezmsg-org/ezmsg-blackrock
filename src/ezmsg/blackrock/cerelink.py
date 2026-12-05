@@ -288,6 +288,15 @@ _FRONT_END_DELAY = {
     t: butterworth_dc_group_delay(3, 7500.0) for t in (DeviceType.HUB1, DeviceType.HUB2, DeviceType.HUB3)
 }
 
+# Channel-config replies that can change a sample group's membership (cbproto
+# types.h): the full CHANREP (e.g. a CCF load), CHANREPAINP (the raw-stream
+# flag, i.e. the RAW group) and CHANREPSMP (smpgroup). pycbsdk exports no names.
+_GROUP_CONFIG_PKTTYPES = (0x40, 0x47, 0x48)
+# A reconfig sends one reply per channel, so the group is re-read once they stop
+# for _GROUP_CHECK_QUIET seconds, but never later than _GROUP_CHECK_MAX after the first.
+_GROUP_CHECK_QUIET = 0.2
+_GROUP_CHECK_MAX = 1.0
+
 
 def _per_channel_or_scalar(values: np.ndarray) -> float | np.ndarray:
     """A float when every channel shares the value, else a copy of the per-channel array.
@@ -310,8 +319,11 @@ class CereLinkSignalProducerState(_CereLinkSharedState):
     write_idx: int = 0
     read_idx: int = 0
     last_ts_ns: int | None = None  # device time of the last sample emitted
+    channels: list[int] | None = None  # the group's channel ids the stream is built for
     n_channels: int = 0
-    dropped_width: int | None = None  # last mismatched batch width warned about
+    dropping: bool = False  # in a run of mismatched batches (warned once per run)
+    group_pending: bool = False  # the group's membership changed; drop batches until the rebuild
+    dropped_batches: int = 0  # batches dropped while group_pending, reported at the rebuild
     template: AxisArray | None = None
     conversion: np.ndarray | None = None  # float64 [n_ch], raw -> uV slope
     conversion_offset: np.ndarray | None = None  # float64 [n_ch], uV at raw 0 (not a time offset)
@@ -559,7 +571,20 @@ class _CereLinkBaseProducer(
 
 
 class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereLinkSignalProducerState]):
-    """Streams one continuous sample-group as :class:`AxisArray`."""
+    """Streams one continuous sample-group as :class:`AxisArray`.
+
+    Follows the device's group membership while running: when another client
+    (or a CCF load) changes which channels the group samples, the stream is
+    rebuilt for the new channels and starts a new ``segment``.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Taken by the batch callback (pycbsdk thread) while it writes the ring,
+        # and by _build_stream (loop thread) while it swaps in a new one.
+        self._ring_lock = threading.Lock()
+        self._group_check: asyncio.TimerHandle | None = None
+        self._group_check_deadline: float | None = None
 
     def _apply_slice_configure(self, cfg: SliceConfig) -> None:
         sess = self.state.session
@@ -586,11 +611,90 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
         sess.set_ac_input_coupling(channels, cfg.channel_type, cfg.ac_input_coupling)
 
     def _setup_subscription(self, loop: asyncio.AbstractEventLoop) -> None:
+        st = self.state
         rate = self.settings.subscribe_rate
-        channels = self.state.session.get_group_channels(int(rate))
-        if not channels:
-            self.state.n_channels = 0
+        st.data_event = asyncio.Event()
+        self._build_stream(st.session.get_group_channels(int(rate)))
+
+        # Registered even for an empty group, so the stream starts if the group is
+        # filled later. pycbsdk can't unregister one callback, so a rebuild swaps
+        # the state behind these rather than registering new ones.
+        @st.session.on_group_batch(rate)
+        def _on_group_batch(samples, timestamps):
+            self._handle_group_batch(samples, timestamps, loop)
+
+        def _on_group_config(header, data):
+            # Stop taking batches as soon as membership differs, not when the
+            # debounced check runs: a change can pass back through the old width
+            # (e.g. a same-count swap), and those batches would go out under the
+            # old channels' labels. The mirror is updated before this dispatches;
+            # in CLIENT mode it can lag by a packet, which the next reply catches.
+            session = st.session
+            if not st.group_pending and session is not None and session.get_group_channels(int(rate)) != st.channels:
+                with self._ring_lock:
+                    st.group_pending = True
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self._schedule_group_check, loop)
+
+        for pkt_type in _GROUP_CONFIG_PKTTYPES:
+            st.session.on_config(pkt_type)(_on_group_config)
+
+    def _schedule_group_check(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Debounce channel-config replies into one :meth:`_check_group` (loop thread)."""
+        now = loop.time()
+        if self._group_check_deadline is None:
+            self._group_check_deadline = now + _GROUP_CHECK_MAX
+        if self._group_check is not None:
+            self._group_check.cancel()
+        self._group_check = loop.call_at(min(now + _GROUP_CHECK_QUIET, self._group_check_deadline), self._check_group)
+
+    def _check_group(self) -> None:
+        """Rebuild the stream if the group's channel list changed since it was built.
+
+        The config mirror is updated before pycbsdk dispatches the reply, so it
+        is current here. Batches that arrived while the change was pending were
+        dropped by :meth:`_handle_group_batch`, hence the new segment.
+        """
+        self._group_check = self._group_check_deadline = None
+        st = self.state
+        if st.session is None:
             return
+        channels = st.session.get_group_channels(int(self.settings.subscribe_rate))
+        if channels == st.channels:
+            # Changed and changed back: nothing to rebuild. Any batches dropped
+            # meanwhile leave a gap in device time, which starts a new segment.
+            with self._ring_lock:
+                st.group_pending = False
+            return
+        logger.info(
+            "CereLink: %s group changed from %d to %d channels; rebuilding the stream (%d batches dropped)",
+            self.settings.subscribe_rate.name,
+            len(st.channels or ()),
+            len(channels),
+            st.dropped_batches,
+        )
+        self._build_stream(channels)
+        self._segment += 1
+        # Wake a _produce waiting on the old ring: an emptied group sends no more
+        # batches to do it, and would leave it waiting forever.
+        st.data_event.set()
+
+    def _build_stream(self, channels: list[int]) -> None:
+        """Size everything for ``channels``: ring buffer, scaling, filter delay, template.
+
+        Only the ring fields are read by the batch callback, so only they are
+        swapped under the lock; the rest is read on the loop thread, which this
+        runs on.
+        """
+        st = self.state
+        if not channels:
+            with self._ring_lock:
+                st.channels = []
+                st.n_channels = 0
+                st.group_pending = False
+                st.dropped_batches = 0
+            return
+        rate = self.settings.subscribe_rate
         n_ch = len(channels)
         fs = rate.hz
         buff_samples = max(1, int(self.settings.cont_buffer_dur * fs))
@@ -616,23 +720,22 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
             stream_dim="time",
         )
 
-        st = self.state
-        st.buffer_data = np.zeros((buff_samples, n_ch), dtype=np.int16)
-        st.buffer_timestamps = np.zeros(buff_samples, dtype=np.uint64)
-        st.write_idx = 0
-        st.read_idx = 0
-        st.last_ts_ns = None
-        st.n_channels = n_ch
-        st.dropped_width = None
         st.conversion = conversion
         st.conversion_offset = conversion_offset
         st.filter_delay = self._compute_filter_delay(channels)
         st.template = _with_config_id(replace(template, attrs=self._signal_attrs()), *self._scaling())
-        st.data_event = asyncio.Event()
-
-        @st.session.on_group_batch(rate)
-        def _on_group_batch(samples, timestamps):
-            self._handle_group_batch(samples, timestamps, loop)
+        st.last_ts_ns = None
+        buffer_data = np.zeros((buff_samples, n_ch), dtype=np.int16)
+        buffer_timestamps = np.zeros(buff_samples, dtype=np.uint64)
+        with self._ring_lock:
+            st.channels = list(channels)
+            st.buffer_data = buffer_data
+            st.buffer_timestamps = buffer_timestamps
+            st.write_idx = 0
+            st.read_idx = 0
+            st.n_channels = n_ch
+            st.dropping = st.group_pending = False
+            st.dropped_batches = 0
 
     def update_settings(self, new_settings: CereLinkSignalSettings) -> None:
         """Also relabel the template when ``microvolts`` changes in place (it is non-reset)."""
@@ -700,24 +803,31 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
         timestamps: np.ndarray,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
+        with self._ring_lock:
+            self._write_ring(samples, timestamps, loop)
+
+    def _write_ring(self, samples: np.ndarray, timestamps: np.ndarray, loop: asyncio.AbstractEventLoop) -> None:
         st = self.state
+        if st.group_pending:  # membership changed; _check_group is about to rebuild
+            st.dropped_batches += 1
+            return
         n_ch = st.n_channels
         width = samples.shape[1]
         if width == n_ch + 1 and n_ch % 2:
             samples = samples[:, :n_ch]  # the batch is dlen*2 wide: one dword-padding column
         elif width != n_ch:
-            # Sized for a different group, e.g. a batch still in flight across
+            # Sized for a different group, e.g. still in flight across
             # set_sample_group (#57). Narrower can't be written; wider would put
-            # samples on the wrong channels. Drop it, warning once per width.
-            if st.dropped_width != width:
-                st.dropped_width = width
+            # samples on the wrong channels. Drop it, warning once per run.
+            if not st.dropping:
+                st.dropping = True
                 logger.warning(
-                    "CereLink: dropping %d-channel batch(es) on a %d-channel subscription "
-                    "(stale after a group change?)",
+                    "CereLink: dropping %d-channel batch(es) on a %d-channel subscription (group changing?)",
                     width,
                     n_ch,
                 )
             return
+        st.dropping = False
         w = st.write_idx
         n = len(timestamps)
         buff_len = len(st.buffer_timestamps)
@@ -739,12 +849,16 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
             st.data_event.set()
 
     def _on_teardown_pre_close(self) -> None:
+        if self._group_check is not None:
+            self._group_check.cancel()
+            self._group_check = self._group_check_deadline = None
         if self.state.data_event is not None:
             self.state.data_event.set()
 
     def _on_channel_maps_reloaded(self) -> None:
-        rate = self.settings.subscribe_rate
-        channels = self.state.session.get_group_channels(int(rate))
+        # The channels the stream is built for, not a fresh query: a group change
+        # not yet picked up by _check_group must not resize the ch axis alone.
+        channels = self.state.channels
         if not channels or self.state.template is None:
             return
         ch_info = self._build_ch_info(channels)
@@ -769,7 +883,7 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
             if read_idx == read_term:
                 st.data_event.clear()
                 await st.data_event.wait()
-                if st.session is None:  # closed while waiting
+                if st.session is None or st.n_channels == 0:  # closed, or group emptied, while waiting
                     return None
                 continue
 

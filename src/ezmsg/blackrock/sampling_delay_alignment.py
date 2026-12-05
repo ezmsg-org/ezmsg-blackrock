@@ -189,11 +189,12 @@ class SamplingDelayAlignmentState:
     nb_w: npt.NDArray | None = None
     """numba FIR kernel weights, shape ``(filter_len, n_cols)`` -- the same taps
     as :attr:`fir`, reversed and laid out per flattened sample column, in the
-    data dtype. Set only on the numpy backend when numba is installed; ``None``
+    working (float) dtype. Set only on the numpy backend when numba is installed; ``None``
     otherwise, which selects the portable tap-sum."""
 
     hist: npt.NDArray | None = None
-    """Carried input history, shape ``(filter_len-1, *sample_shape)``. On the
+    """Carried input history, shape ``(filter_len-1, *sample_shape)``, in the
+    working dtype (the input's, promoted to at least float32). On the
     numba path this is a view of the leading rows of :attr:`scratch`; elsewhere
     it owns its memory (see :func:`_own`)."""
 
@@ -288,17 +289,24 @@ class SamplingDelayAlignmentTransformer(
         k = np.arange(n_taps)[:, None]
         h = np.sinc(k - m - d[None, :]) * np.blackman(n_taps)[:, None]
         h = h / h.sum(axis=0, keepdims=True)
+        # The taps are fractional, so the filter runs in the input dtype promoted
+        # with float32, never the input dtype itself: cast to an integer dtype,
+        # every tap but slot 0's truncates to 0 and the output is silently zero
+        # (#44). float64 stays float64. hist carries this working dtype and
+        # _process casts each chunk to it.
         if is_mlx:
+            wdtype = (_mx.zeros(1, dtype=dtype) * _mx.zeros(1, dtype=_mx.float32)).dtype
             self._state.fir = _mx.array(h.astype(np.float32))
-            self._state.hist = _mx.zeros((n_taps - 1,) + sample_shape, dtype=dtype)
+            self._state.hist = _mx.zeros((n_taps - 1,) + sample_shape, dtype=wdtype)
             self._state.conv_w = self._mlx_conv_weight(h, sample_shape, dtype)
         else:
             # h is numpy; convert to the backend then to its dtype (dtype may be
             # a non-numpy dtype, e.g. torch.float32, that numpy.astype rejects).
-            self._state.fir = xp.astype(xp.asarray(h), dtype)
-            self._state.hist = xp.zeros((n_taps - 1,) + sample_shape, dtype=dtype)
+            wdtype = xp.result_type(dtype, xp.float32)
+            self._state.fir = xp.astype(xp.asarray(h), wdtype)
+            self._state.hist = xp.zeros((n_taps - 1,) + sample_shape, dtype=wdtype)
             self._state.conv_w = None
-            self._state.nb_w = self._column_taps(h, sample_shape, dtype) if _use_numba(message.data) else None
+            self._state.nb_w = self._column_taps(h, sample_shape, wdtype) if _use_numba(message.data) else None
 
     @staticmethod
     def _column_taps(h: npt.NDArray, sample_shape: tuple[int, ...], dtype: Any) -> npt.NDArray | None:
@@ -449,6 +457,8 @@ class SamplingDelayAlignmentTransformer(
             x = xp.moveaxis(x, ax_idx, 0)
 
         st = self._state
+        if x.dtype != st.hist.dtype:  # e.g. int16 in: filter in float (see _reset_state)
+            x = x.astype(st.hist.dtype) if is_mlx else xp.astype(x, st.hist.dtype)
         fir = st.fir
         n_taps = fir.shape[0]
         n = x.shape[0]

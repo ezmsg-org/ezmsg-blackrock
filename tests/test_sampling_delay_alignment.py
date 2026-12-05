@@ -707,3 +707,36 @@ def test_passthrough_does_not_warm(monkeypatch):
 
     SamplingDelayAlignmentTransformer(settings=SamplingDelayAlignmentSettings(filter_len=0))
     assert not warmed
+
+
+@pytest.mark.parametrize("backend", ["numba", "portable", "mlx", "torch"])
+def test_integer_input_is_filtered_in_float(backend, monkeypatch):
+    """int16 input (e.g. a recording read without its conversion factor) must
+    not truncate the fractional taps to 0 (#44): the output is float32 and
+    matches the float32-input result on every channel, and a -32768 sample --
+    which ``abs`` can't flip positive in int16 -- is still caught as a rail."""
+    if backend == "portable":
+        monkeypatch.setattr(sda, "_nb", None)
+    elif backend == "numba":
+        pytest.importorskip("ezmsg.blackrock._numba_kernels")
+    to_backend, to_numpy = lambda a: a, np.asarray
+    if backend == "mlx":
+        mx = pytest.importorskip("mlx.core")
+        to_backend = mx.array
+    elif backend == "torch":
+        torch = pytest.importorskip("torch")
+        to_backend, to_numpy = torch.from_numpy, lambda a: a.numpy()
+
+    x = (np.random.default_rng(30).standard_normal((600, 64)) * 1000).astype(np.int16)
+    x[200:204, 33] = -32768
+
+    def run(data):
+        proc = sampling_delay_alignment(rail_threshold=8191.0)
+        return to_numpy(proc(_aa(to_backend(data))).data)
+
+    y_int = run(x)
+    y_float = run(x.astype(np.float32))
+    assert y_int.dtype == np.float32
+    np.testing.assert_allclose(y_int, y_float, rtol=1e-6, atol=1e-3)
+    assert np.all(np.abs(y_int).max(axis=0) > 100)  # no dead channels
+    assert np.abs(y_int[200:215, 33]).max() < 8191  # -32768 held, not rung

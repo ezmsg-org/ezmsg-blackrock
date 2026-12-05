@@ -311,6 +311,7 @@ class CereLinkSignalProducerState(_CereLinkSharedState):
     read_idx: int = 0
     last_ts_ns: int | None = None  # device time of the last sample emitted
     n_channels: int = 0
+    dropped_width: int | None = None  # last mismatched batch width warned about
     template: AxisArray | None = None
     conversion: np.ndarray | None = None  # float64 [n_ch], raw -> uV slope
     conversion_offset: np.ndarray | None = None  # float64 [n_ch], uV at raw 0 (not a time offset)
@@ -622,6 +623,7 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
         st.read_idx = 0
         st.last_ts_ns = None
         st.n_channels = n_ch
+        st.dropped_width = None
         st.conversion = conversion
         st.conversion_offset = conversion_offset
         st.filter_delay = self._compute_filter_delay(channels)
@@ -700,8 +702,22 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
     ) -> None:
         st = self.state
         n_ch = st.n_channels
-        if samples.shape[1] > n_ch:
-            samples = samples[:, :n_ch]  # drop dword-padding columns
+        width = samples.shape[1]
+        if width == n_ch + 1 and n_ch % 2:
+            samples = samples[:, :n_ch]  # the batch is dlen*2 wide: one dword-padding column
+        elif width != n_ch:
+            # Sized for a different group, e.g. a batch still in flight across
+            # set_sample_group (#57). Narrower can't be written; wider would put
+            # samples on the wrong channels. Drop it, warning once per width.
+            if st.dropped_width != width:
+                st.dropped_width = width
+                logger.warning(
+                    "CereLink: dropping %d-channel batch(es) on a %d-channel subscription "
+                    "(stale after a group change?)",
+                    width,
+                    n_ch,
+                )
+            return
         w = st.write_idx
         n = len(timestamps)
         buff_len = len(st.buffer_timestamps)

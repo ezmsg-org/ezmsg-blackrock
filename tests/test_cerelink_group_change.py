@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import ezmsg.blackrock.cerelink as cerelink
-from ezmsg.blackrock.cerelink import CereLinkSignalProducer, CereLinkSignalSettings, DeviceType
+from ezmsg.blackrock.cerelink import CereLinkSignalProducer, CereLinkSignalSettings, DeviceType, SampleRate
 
 CHANREPSMP = 0x48
 T0_NS = 1_700_000_000_000_000_000
@@ -20,6 +20,9 @@ class FakeSession:
         self.channels = list(channels)
         self.batch_cb = None
         self.config_cbs: dict[int, object] = {}
+        self.labels: dict[int, str] = {}
+        self.scale = 0.25
+        self.smpfilter = 7
 
     def get_group_channels(self, group_id: int) -> list[int]:
         return list(self.channels)
@@ -39,10 +42,17 @@ class FakeSession:
         return deco
 
     def get_channel_label(self, ch_id: int) -> str:
-        return f"ch{ch_id}"
+        return self.labels.get(ch_id, f"ch{ch_id}")
 
     def get_channel_conversion(self, ch_id: int, source: str) -> dict:
-        return {"scale": 0.25, "offset": 0.0, "unit": "uV"}
+        return {"scale": self.scale, "offset": 0.0, "unit": "uV"}
+
+    def get_channel_smpfilter(self, ch_id: int) -> int:
+        return self.smpfilter
+
+    def get_filter_info(self, filter_id: int) -> dict:
+        lp_hz = {6: 500, 7: 150}[filter_id]  # HUB1's LP 500 Hz and LP 150 Hz
+        return {"label": f"LP {lp_hz}Hz", "hpfreq": 0, "hporder": 0, "lpfreq": lp_hz * 1000, "lporder": 4}
 
     def reply(self, packet_type: int = CHANREPSMP) -> None:
         """A channel-config reply, delivered from pycbsdk's thread as the real one is."""
@@ -63,10 +73,10 @@ def _fast_debounce(monkeypatch):
     monkeypatch.setattr(cerelink, "_GROUP_CHECK_MAX", 0.1)
 
 
-def _open(session: FakeSession) -> CereLinkSignalProducer:
+def _open(session: FakeSession, **settings) -> CereLinkSignalProducer:
     """Subscribe as _open_and_configure would, minus the device; call inside a running loop."""
     producer = CereLinkSignalProducer(
-        settings=CereLinkSignalSettings(device_type=DeviceType.NPLAY, cbtime=True, microvolts=False)
+        settings=CereLinkSignalSettings(device_type=DeviceType.NPLAY, cbtime=True, microvolts=False, **settings)
     )
     producer.state.session = session
     producer.state.ch_positions = {}
@@ -243,3 +253,38 @@ def test_teardown_cancels_a_pending_check():
         return producer.state.n_channels
 
     assert asyncio.run(go()) == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "attr"),
+    [
+        (lambda s: s.labels.update({2: "renamed"}), "labels"),
+        (lambda s: setattr(s, "scale", 0.5), "conversion"),
+        (lambda s: setattr(s, "smpfilter", 6), "filter_delay"),  # seen on hardware via a CCF load
+    ],
+)
+def test_metadata_change_without_membership_change_restamps_in_place(change, attr):
+    """Same channels, new labels/scaling/filter: the description is updated and
+    config_id changes, but nothing is dropped and the segment stays."""
+
+    async def go():
+        sess = FakeSession([1, 2, 3, 4])
+        producer = _open(sess, subscribe_rate=SampleRate.SR_2kHz)
+        sess.batch(4)
+        first = await producer._produce()
+        change(sess)
+        sess.reply()
+        sess.batch(4)  # not held back: membership didn't change
+        mid = await producer._produce()  # sent before the debounced refresh: old description
+        await _settle()
+        sess.batch(4)
+        return first, mid, await producer._produce()
+
+    first, mid, second = asyncio.run(go())
+    assert mid.config_id == first.config_id
+    assert second.config_id != first.config_id
+    assert second.segment == first.segment
+    if attr == "labels":
+        assert _labels(second)[1] == "renamed"
+    else:
+        assert second.attrs[attr] != first.attrs[attr]

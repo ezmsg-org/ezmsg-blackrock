@@ -288,10 +288,11 @@ _FRONT_END_DELAY = {
     t: butterworth_dc_group_delay(3, 7500.0) for t in (DeviceType.HUB1, DeviceType.HUB2, DeviceType.HUB3)
 }
 
-# Channel-config replies that can change a sample group's membership (cbproto
-# types.h): the full CHANREP (e.g. a CCF load), CHANREPAINP (the raw-stream
-# flag, i.e. the RAW group) and CHANREPSMP (smpgroup). pycbsdk exports no names.
-_GROUP_CONFIG_PKTTYPES = (0x40, 0x47, 0x48)
+# Channel-config replies that can change what the stream describes (cbproto
+# types.h): the full CHANREP (e.g. a CCF load), CHANREPLABEL, CHANREPSCALE,
+# CHANREPAINP (the raw-stream flag, i.e. the RAW group) and CHANREPSMP
+# (smpgroup and smpfilter). pycbsdk exports no names.
+_GROUP_CONFIG_PKTTYPES = (0x40, 0x41, 0x42, 0x47, 0x48)
 # A reconfig sends one reply per channel, so the group is re-read once they stop
 # for _GROUP_CHECK_QUIET seconds, but never later than _GROUP_CHECK_MAX after the first.
 _GROUP_CHECK_QUIET = 0.2
@@ -661,10 +662,18 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
             return
         channels = st.session.get_group_channels(int(self.settings.subscribe_rate))
         if channels == st.channels:
-            # Changed and changed back: nothing to rebuild. Any batches dropped
-            # meanwhile leave a gap in device time, which starts a new segment.
+            # Membership unchanged (or changed and changed back): nothing to
+            # rebuild. Any batches dropped meanwhile leave a gap in device time,
+            # which starts a new segment.
             with self._ring_lock:
                 st.group_pending = False
+            # Labels, scaling or filters may still have changed; samples sent
+            # before this ran carry the old description.
+            if self._refresh_channel_metadata():
+                logger.info(
+                    "CereLink: %s channel labels, scaling or filters changed; updated the stream description",
+                    self.settings.subscribe_rate.name,
+                )
             return
         logger.info(
             "CereLink: %s group changed from %d to %d channels; rebuilding the stream (%d batches dropped)",
@@ -856,19 +865,41 @@ class CereLinkSignalProducer(_CereLinkBaseProducer[CereLinkSignalSettings, CereL
             self.state.data_event.set()
 
     def _on_channel_maps_reloaded(self) -> None:
-        # The channels the stream is built for, not a fresh query: a group change
-        # not yet picked up by _check_group must not resize the ch axis alone.
-        channels = self.state.channels
-        if not channels or self.state.template is None:
-            return
+        self._refresh_channel_metadata()
+
+    def _refresh_channel_metadata(self) -> bool:
+        """Re-read the stream's channel labels/positions, scaling and filter delay,
+        and restamp the template if any changed. Returns whether it did.
+
+        Uses the channels the stream is built for, not a fresh query: a group
+        change not yet picked up by _check_group must not resize the ch axis
+        alone. No data is lost, so no new segment; the new ``config_id`` tells
+        consumers the description changed.
+        """
+        st = self.state
+        channels = st.channels
+        if not channels or st.template is None:
+            return False
         ch_info = self._build_ch_info(channels)
+        conversion, conversion_offset = self._compute_conversion(channels)
+        filter_delay = self._compute_filter_delay(channels)
+        old = st.template
+        if (
+            np.array_equal(ch_info, old.axes["ch"].data)
+            and np.array_equal(conversion, st.conversion)
+            and np.array_equal(conversion_offset, st.conversion_offset)
+            and filter_delay == st.filter_delay
+        ):
+            return False
         new_ch_ax = AxisArray.CoordinateAxis(data=ch_info, dims=["ch"], unit="struct")
         new_ch_ax.fingerprint
-        old = self.state.template
-        self.state.filter_delay = self._compute_filter_delay(channels)
-        self.state.template = _with_config_id(
+        st.conversion = conversion
+        st.conversion_offset = conversion_offset
+        st.filter_delay = filter_delay
+        st.template = _with_config_id(
             replace(old, axes={**old.axes, "ch": new_ch_ax}, attrs=self._signal_attrs()), *self._scaling()
         )
+        return True
 
     async def _produce(self) -> AxisArray | None:
         st = self.state
